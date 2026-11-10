@@ -1,0 +1,11 @@
+# Copy to local_data.yaml and replace paths. That local override is ignored by Git.
+candidates_glob: /replace/with/RecFlow/raw/cohort_all_stage/*.feather
+exposures_glob: /replace/with/RecFlow/raw/realshow/*.feather
+output_dir: ../data/processed/recflow_v1
+session_gap_minutes: 30
+split_fractions: [0.70, 0.85]
+gammas: [0.95, 0.99]
+history:
+  lag_minutes: 30
+  max_time_groups: 20
+proxy_slate_size: 10

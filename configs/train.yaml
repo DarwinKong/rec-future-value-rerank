@@ -1,0 +1,22 @@
+data_dir: ../data/processed/recflow_v1
+runs_dir: ../runs
+target: target_future_effective_gamma_0p99
+model: gru  # baseline (comparison only) | mlp | gru
+seed: 42
+baseline:
+  ridge_alpha: 10.0
+neural:
+  embedding_dim: 16
+  hidden_dim: 64
+  dropout: 0.2
+  batch_size: 32
+  epochs: 30
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  patience: 5
+  ordinal:
+    method: zero_plus_positive_quantiles
+    max_positive_bins: 5
+    min_positive_bin_samples: 20
+  include_user_ids: false
+  device: cpu
