@@ -39,8 +39,11 @@ class OrderedCumulativeHead(nn.Module):
     def forward(self, representation):
         return self.score(representation) - self.cutpoints().unsqueeze(0)
 
-    def encode_targets(self, targets):
-        return (targets.unsqueeze(1) > self.thresholds.unsqueeze(0)).to(torch.float32)
+    def encode_classes(self, classes):
+        if ((classes < 0) | (classes > len(self.thresholds))).any():
+            raise ValueError("Ordinal classes must be assigned using training-fitted thresholds")
+        levels = torch.arange(len(self.thresholds), device=classes.device)
+        return (classes.unsqueeze(1) > levels.unsqueeze(0)).to(torch.float32)
 
     def class_probabilities(self, logits):
         survival = torch.sigmoid(logits)

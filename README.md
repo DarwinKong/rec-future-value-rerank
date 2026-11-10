@@ -1,6 +1,6 @@
 # 会话内未来价值与列表重排
 
-基于RecFlow请求日志，构建会话内未来价值标签，结合用户历史行为和当前列表预测后续累计有效观看。当前实现数据处理、统计基线和可选PyTorch模型，尚未实现PPO或反事实策略评估。
+基于RecFlow请求日志，构建会话内未来价值标签，结合用户历史行为和当前列表预测后续累计有效观看。当前实现数据处理、统计基线和Attention-DNN序数模型，尚未实现PPO或反事实策略评估。
 
 **当前状态：项目代码已创建，尚未安装依赖、执行预处理、运行测试或训练。** 此前工作目录中的原始数据已复制到 data/raw/，已有标签和特征保存在 data/imported/，来源与SHA256校验记录保存在 data/provenance/。
 
@@ -62,15 +62,19 @@ r[t] = 当前请求实际曝光视频的有效观看数
 ```bash
 rfv-train --config configs/train.yaml --model baseline
 # 以下需要PyTorch：
-rfv-train --config configs/train.yaml --model mlp
-rfv-train --config configs/train.yaml --model gru
+rfv-train --config configs/train.yaml --model dnn
+# mean池化及GRU比较模型也保留 --model mlp / --model gru
 ```
 
-- baseline：均值与Ridge回归，按验证集MAE选优。
-- mlp：历史视频池化、当前列表固定槽位编码及用户/内容特征融合。
-- gru：历史同时间组先池化，再按组间顺序GRU；其他结构与mlp一致。
+- dnn（默认主模型）：三类历史分别Sum Pooling，候选Self-Attention加Attention Pooling，当前列表按位置拼接，Concat后MLP(128,64)，输出有序阈值logits。
+- baseline：均值与Ridge回归，仅作比较；按验证集MAE选优。
+- mlp / gru：候选均值加历史均值/分组GRU比较架构，也使用序数头。
 
-默认预测 target_future_effective_gamma_0p99，神经模型采用Huber损失、非负输出及验证集早停。词表和标准化只用训练集。run.json保存参数、目标、数据清单指纹和输入文件指纹。模型与中间结果不提交Git，不会自动上传、提交或推送。
+默认目标target_future_effective_gamma_0p99。训练集自动拟合“零值独立+正值分位数”档位，重复值导致小档时减少档数并重算；配置最多5个正值档、每档至少20条。当前导入训练快照对应4个总档位，计数118/31/30/31。边界不写死、验证和测试不参与拟合。
+
+神经模型使用BCEWithLogitsLoss和验证集threshold BCE早停，概率保持有序。词表、标准化和档内均值只用训练集。run.json保存参数、目标和数据指纹；ordinal_spec.json保存训练档位及代表值。模型与中间结果不提交Git，不会自动上传、提交或推送。
+
+详细结构见docs/model_architecture.md。神经模型代码已接入，但尚未运行模型训练。
 
 ## 独立评估
 
@@ -80,7 +84,7 @@ rfv-train --config configs/train.yaml --model gru
 rfv-evaluate --run-dir RUN_DIRECTORY --split test
 ```
 
-保存test_metrics.json和test_predictions.csv。指标包括请求级MAE/RMSE、会话和用户等权指标，以及最大会话占比。评估不重新训练或拟合词表，不用于证明新排序策略收益。只加载自己生成且可信的模型文件。
+保存test_metrics.json和test_predictions.csv。神经模型指标包括阈值BCE、档位MAE/准确率及按训练档均值解码后的请求级MAE/RMSE、会话和用户等权指标，以及最大会话占比。CSV同时输出各档概率、中位档及期望档位分数。档均值解码存在尾部外推限制。评估不重新训练或拟合词表，不用于证明新排序策略收益。只加载自己生成且可信的模型文件。
 
 ## 测试
 
@@ -88,7 +92,7 @@ rfv-evaluate --run-dir RUN_DIRECTORY --split test
 pytest
 ```
 
-未安装PyTorch时跳过神经编码测试，其余标签与时间边界测试仍可运行。本轮只写入代码，以上命令均尚未执行。
+未安装PyTorch时跳过神经编码测试，其余标签与时间边界测试仍可运行。完整pytest和神经训练尚未执行；轻量语法与训练分档检查不产生训练结果。
 
 详细口径见 docs/research_protocol.md 和 docs/data_schema.md。当前小样本仅用于流程开发，后续先扩大数据，再进行模型消融和策略研究。
 

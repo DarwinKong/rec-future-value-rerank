@@ -20,3 +20,11 @@ def test_nonfinite_predictions_and_session_overlap_rejected():
     with pytest.raises(ValueError):
         assert_disjoint_sessions(pd.DataFrame(dict(session_id=[1])),
                                  pd.DataFrame(dict(session_id=[1])))
+
+
+def test_ordinal_metrics_use_ordered_threshold_targets():
+    from rec_future_value.metrics import ordinal_metrics
+    scores = ordinal_metrics([0., 3., 9.], [[-8, -9, -10], [9, 8, -8], [10, 9, 8]], [0., 2., 5.])
+    assert scores["ordinal_class_mae"] == 0
+    assert scores["ordinal_class_accuracy"] == 1
+    assert scores["threshold_bce"] < .001

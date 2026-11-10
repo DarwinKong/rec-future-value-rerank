@@ -8,7 +8,7 @@ import pandas as pd
 from .config import file_sha256, write_json
 from .data.io import load_split, assert_disjoint_sessions
 from .data.features import tabular_features
-from .metrics import regression_metrics
+from .metrics import regression_metrics, ordinal_metrics
 
 
 def predict_neural(run_dir, run, frame):
@@ -20,13 +20,16 @@ def predict_neural(run_dir, run, frame):
     model = FutureValueModel(tokenizer.state, **run["architecture"])
     model.load_state_dict(torch.load(run_dir / "model.pt", map_location="cpu", weights_only=True))
     model.eval()
-    loader = DataLoader(RequestDataset(frame, tokenizer, run["target"]), batch_size=128,
+    loader = DataLoader(RequestDataset(frame, tokenizer, run["target"], run["ordinal_spec"]["thresholds"]), batch_size=128,
                         shuffle=False, collate_fn=collate_requests)
-    predictions = []
+    predictions, all_logits, all_probabilities = [], [], []
     with torch.no_grad():
         for batch in loader:
-            predictions.append(model(to_device(batch, "cpu")).numpy())
-    return np.concatenate(predictions)
+            logits = model(to_device(batch, "cpu"))
+            predictions.append(model.ordinal.expected_value(logits).numpy())
+            all_logits.append(logits.numpy())
+            all_probabilities.append(model.ordinal.class_probabilities(logits).numpy())
+    return np.concatenate(predictions), np.concatenate(all_logits), np.concatenate(all_probabilities)
 
 
 def main():
@@ -47,16 +50,24 @@ def main():
     if args.split == "test":
         assert_disjoint_sessions(load_split(data, "train", run["target"]),
                                  load_split(data, "validation", run["target"]), frame)
+    logits, probabilities = None, None
     if run["model_type"] == "baseline":
         prediction = joblib.load(root / "model.joblib").predict(tabular_features(frame))
     else:
-        prediction = predict_neural(root, run, frame)
+        prediction, logits, probabilities = predict_neural(root, run, frame)
     prediction = np.maximum(prediction, 0)
     scores = regression_metrics(frame[run["target"]], prediction, frame)
+    if logits is not None:
+        scores.update(ordinal_metrics(frame[run["target"]], logits, run["ordinal_spec"]["thresholds"]))
     write_json(root / f"{args.split}_metrics.json", dict(target=run["target"],
         split=args.split, metrics=scores, interpretation="Logging-policy return prediction only"))
     rows = frame[["request_id", "user_id", "session_id", run["target"]]].copy()
     rows["prediction"] = prediction
+    if logits is not None:
+        rows["ordinal_median_class"] = (logits > 0).sum(1)
+        rows["ordinal_expected_class"] = probabilities @ np.arange(probabilities.shape[1])
+        for k in range(probabilities.shape[1]):
+            rows[f"class_probability_{k}"] = probabilities[:, k]
     rows.to_csv(root / f"{args.split}_predictions.csv", index=False, encoding="utf-8-sig")
     print(json.dumps(scores, ensure_ascii=False, indent=2))
 

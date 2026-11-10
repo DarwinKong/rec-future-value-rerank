@@ -48,3 +48,80 @@ class HistoryEncoder(nn.Module):
                                       batch_first=True, enforce_sorted=False)
         _, hidden = self.gru(packed)
         return hidden[-1] * (n_groups > 0).unsqueeze(-1)
+
+
+class HistoryPoolingEncoder(nn.Module):
+    """Independent per-event transform, then masked sum/mean. No within-group order assumed."""
+    def __init__(self, hidden_dim, pooling="sum"):
+        super().__init__()
+        if pooling not in ["sum", "mean"]:
+            raise ValueError("History pooling must be sum or mean")
+        self.pooling = pooling
+        self.event = nn.Sequential(nn.Linear(hidden_dim + 8, hidden_dim), nn.ReLU())
+
+    def forward(self, values, history):
+        values = self.event(torch.cat([values, history["behavior"]], dim=-1))
+        if self.pooling == "mean":
+            return masked_mean(values, history["mask"])
+        return (values * history["mask"].unsqueeze(-1)).sum(1)
+
+
+class CandidateSetEncoder(nn.Module):
+    """No positional embeddings: set permutation invariant after masked pooling."""
+    def __init__(self, hidden_dim, heads=2, dropout=.2, encoder="attention", pooling="attention"):
+        super().__init__()
+        if encoder not in ["attention", "mean"] or pooling not in ["attention", "mean"]:
+            raise ValueError("Unsupported candidate encoder/pooling")
+        self.encoder, self.pooling = encoder, pooling
+        if encoder == "attention":
+            if heads < 1 or hidden_dim % heads:
+                raise ValueError("hidden_dim must be divisible by attention heads")
+            self.self_attention = nn.MultiheadAttention(hidden_dim, heads, dropout=dropout,
+                                                        batch_first=True)
+            self.norm1, self.norm2 = nn.LayerNorm(hidden_dim), nn.LayerNorm(hidden_dim)
+            self.dropout = nn.Dropout(dropout)
+            self.ffn = nn.Sequential(nn.Linear(hidden_dim, hidden_dim * 2), nn.ReLU(),
+                                     nn.Dropout(dropout), nn.Linear(hidden_dim * 2, hidden_dim))
+            if pooling == "attention":
+                self.query = nn.Parameter(torch.empty(1, 1, hidden_dim))
+                nn.init.normal_(self.query, std=.02)
+                self.pool_attention = nn.MultiheadAttention(hidden_dim, heads, dropout=dropout,
+                                                            batch_first=True)
+
+    def forward(self, values, mask):
+        if self.encoder == "mean":
+            return masked_mean(values, mask)
+        # Avoid all-masked softmax: temporarily permit a zero dummy token for empty sets.
+        valid = mask.any(1)
+        safe_mask = mask.clone()
+        safe_mask[~valid, 0] = True
+        values = values.masked_fill(~mask.unsqueeze(-1), 0.)
+        attention, _ = self.self_attention(values, values, values,
+            key_padding_mask=~safe_mask, need_weights=False)
+        values = self.norm1(values + self.dropout(attention))
+        values = self.norm2(values + self.dropout(self.ffn(values)))
+        if self.pooling == "mean":
+            result = masked_mean(values, mask)
+        else:
+            query = self.query.expand(values.size(0), -1, -1)
+            result, _ = self.pool_attention(query, values, values,
+                key_padding_mask=~safe_mask, need_weights=False)
+            result = result.squeeze(1)
+        return result * valid.unsqueeze(-1)
+
+
+class OrderedSlateEncoder(nn.Module):
+    """Fixed slots retain item-position correspondence without assuming true display order."""
+    def __init__(self, hidden_dim, slate_size):
+        super().__init__()
+        if slate_size < 1:
+            raise ValueError("slate_size must be positive")
+        self.slate_size = slate_size
+        self.project = nn.Sequential(nn.Linear(slate_size * hidden_dim, hidden_dim), nn.ReLU())
+
+    def forward(self, values, mask):
+        if values.size(1) > self.slate_size:
+            raise ValueError("Slate exceeds configured size")
+        values = values * mask.unsqueeze(-1)
+        values = torch.nn.functional.pad(values, (0, 0, 0, self.slate_size - values.size(1)))
+        return self.project(values.flatten(1))

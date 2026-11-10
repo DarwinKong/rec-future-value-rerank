@@ -1,10 +1,10 @@
 from pathlib import Path
 import hashlib
 import json
-import yaml
 
 
 def load_config(path):
+    import yaml
     path = Path(path).expanduser().resolve()
     with path.open(encoding="utf-8") as handle:
         config = yaml.safe_load(handle)

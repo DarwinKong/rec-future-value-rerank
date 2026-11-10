@@ -1,13 +1,18 @@
 data_dir: ../data/processed/recflow_v1
 runs_dir: ../runs
 target: target_future_effective_gamma_0p99
-model: gru  # baseline (comparison only) | mlp | gru
+model: dnn  # dnn (main) | baseline (comparison only) | mlp | gru
 seed: 42
 baseline:
   ridge_alpha: 10.0
 neural:
   embedding_dim: 16
   hidden_dim: 64
+  candidate_encoder: attention  # attention | mean
+  candidate_pooling: attention  # attention | mean, used by attention encoder
+  attention_heads: 2
+  history_pooling: sum          # sum | mean
+  mlp_dims: [128, 64]
   dropout: 0.2
   batch_size: 32
   epochs: 30

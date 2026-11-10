@@ -4,6 +4,7 @@ import torch
 from torch.utils.data import Dataset
 from .features import tabular_features
 from .preprocess import BEHAVIOR
+from .ordinal_targets import ordinal_classes
 
 ITEM_NAMES = ["video_ids", "author_id", "category_level_one", "category_level_two", "upload_type"]
 HISTORY_KINDS = ["exposed", "effective", "interaction"]
@@ -63,19 +64,22 @@ class FeatureTokenizer:
 
 
 class RequestDataset(Dataset):
-    def __init__(self, frame, tokenizer, target):
+    def __init__(self, frame, tokenizer, target, ordinal_thresholds=None):
         self.records = tokenizer.encode_frame(frame)
         self.targets = frame[target].to_numpy(dtype=np.float32)
+        # Bin assignment uses original float64 labels before batching/downcasting.
+        self.classes = (ordinal_classes(frame[target].to_numpy(float), ordinal_thresholds)
+                        if ordinal_thresholds is not None else np.full(len(frame), -1))
 
     def __len__(self):
         return len(self.records)
 
     def __getitem__(self, index):
-        return self.records[index], self.targets[index]
+        return self.records[index], self.targets[index], self.classes[index]
 
 
 def collate_requests(samples):
-    records, targets = zip(*samples)
+    records, targets, classes = zip(*samples)
     batch = {name: torch.from_numpy(np.stack([r[name] for r in records]))
              for name in ["numeric", "profile"]}
     for prefix in ITEM_PREFIXES:
@@ -98,6 +102,7 @@ def collate_requests(samples):
         if prefix.startswith("hist_"):
             batch[prefix].update(groups=torch.from_numpy(groups), behavior=torch.from_numpy(behavior))
     batch["target"] = torch.tensor(np.asarray(targets), dtype=torch.float32)
+    batch["ordinal_class"] = torch.tensor(np.asarray(classes), dtype=torch.long)
     return batch
 
 

@@ -43,22 +43,17 @@ def fit_ordinal_spec(targets, max_positive_bins=5, min_positive_bin_samples=20):
     positive = values[values > 0]
     if not len(positive):
         raise ValueError("Training targets are all zero; cannot learn positive return levels")
-    n_bins = min(max_positive_bins, max(1, len(positive) // min_positive_bin_samples))
-    quantiles = np.arange(1, n_bins) / n_bins
-    internal = np.unique(np.quantile(positive, quantiles, method="linear")) if len(quantiles) else []
-    thresholds = [0.] + [float(t) for t in internal if 0 < t < positive.max()]
-    while len(thresholds) > 1:
-        counts = np.bincount(ordinal_classes(positive, thresholds), minlength=len(thresholds) + 1)[1:]
-        smallest = int(np.argmin(counts))
-        if counts[smallest] >= min_positive_bin_samples:
+    maximum = min(max_positive_bins, max(1, len(positive) // min_positive_bin_samples))
+    # If ties create a sparse bin, reduce the requested count and refit all quantiles.
+    # Local boundary merging would retain unbalanced remnants of the old quantiles.
+    for n_bins in range(maximum, 0, -1):
+        quantiles = np.arange(1, n_bins) / n_bins
+        internal = np.unique(np.quantile(positive, quantiles, method="linear")) if len(quantiles) else []
+        thresholds = [0.] + [float(t) for t in internal if 0 < t < positive.max()]
+        positive_counts = np.bincount(ordinal_classes(positive, thresholds),
+                                     minlength=len(thresholds) + 1)[1:]
+        if min(positive_counts) >= min_positive_bin_samples or n_bins == 1:
             break
-        if smallest == 0:
-            remove = 1
-        elif smallest == len(counts) - 1:
-            remove = len(thresholds) - 1
-        else:
-            remove = smallest if counts[smallest - 1] <= counts[smallest + 1] else smallest + 1
-        thresholds.pop(remove)
     representatives, counts = fit_representatives(values, thresholds)
     return dict(method="zero_plus_positive_quantiles", thresholds=thresholds,
         representatives=representatives, train_class_counts=counts,

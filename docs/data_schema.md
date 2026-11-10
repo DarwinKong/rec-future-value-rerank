@@ -19,4 +19,6 @@
 
 历史的每个数组位置逐项对齐，包括watch_seconds、各行为二值字段、age_seconds、request_timestamp_ms、time_group_indices。组内无时间顺序，视频数可大于max_time_groups；批处理使用padding及mask。PAD=0，OOV=1，训练词表中的有效ID从2开始，即使源数据视频ID本身为0也不会混淆padding。
 
-序列模型每条输入包含：共享内容编码、候选均值池化、当前列表固定槽位拼接、三类历史池化或分组GRU、用户类别嵌入、训练集标准化的统计特征。默认不嵌入user_id/device_id，防止小样本优先记忆用户；配置可开启作消融。
+主模型每条输入包含：共享内容编码、候选Self-Attention及Attention Pooling、当前列表固定槽位拼接、三类历史分别Sum Pooling、用户类别嵌入、训练集标准化的统计特征。融合MLP后输出有序阈值logits；候选mean和历史mean/GRU保留作比较。默认不嵌入user_id/device_id，防止小样本优先记忆用户；配置可开启作消融。
+
+序数分档仅由训练标签拟合并保存到运行目录的ordinal_spec.json。批处理在原标签float64精度下先计算ordinal_class，再生成阈值二值标签，避免浮点下采样造成边界类别变化。模型输出的期望档位不是原始收益单位；档内均值解码仅为原单位近似。
