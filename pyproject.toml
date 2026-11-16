@@ -20,6 +20,9 @@ dev = ["pytest>=8", "ruff>=0.6"]
 rfv-prepare = "rec_future_value.data.prepare:main"
 rfv-train = "rec_future_value.train:main"
 rfv-evaluate = "rec_future_value.evaluate:main"
+rfv-policy-prepare = "rec_future_value.policy.cli:prepare_main"
+rfv-policy-train = "rec_future_value.policy.cli:train_main"
+rfv-policy-evaluate = "rec_future_value.policy.cli:evaluate_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

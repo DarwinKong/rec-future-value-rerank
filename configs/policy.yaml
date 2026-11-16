@@ -1,0 +1,39 @@
+# Relative paths resolve against this config directory. This is an exploratory protocol.
+data_dir: ../data/processed/recflow_v1
+policy_data_dir: ../data/processed/policy_v1
+runs_dir: ../runs
+target: target_future_effective_gamma_0p99
+action_scope: fixed_top10_permutation
+# Set to a trained dnn run for PPO; BC/DT can train without a scorer.
+scorer_run: null
+seed: 42
+device: cpu
+embedding_dim: 16
+hidden_dim: 64
+heads: 2
+context_requests: 4
+slate_size: 10
+transformer_layers: 1
+bc:
+  epochs: 20
+  patience: 5
+  batch_size: 32
+  learning_rate: 0.001
+dt:
+  epochs: 20
+  patience: 5
+  batch_size: 32
+  learning_rate: 0.001
+  target_quantiles: [0.5, 0.75, 0.9]
+ppo:
+  updates: 50
+  rollout_size: 32
+  max_training_queries: 1600
+  optimization_epochs: 4
+  validate_every: 5
+  learning_rate: 0.0003
+  clip_epsilon: 0.2
+  target_kl: 0.03
+  value_coefficient: 0.5
+  entropy_coefficient: 0.01
+  normalize_advantage: true

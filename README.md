@@ -1,8 +1,8 @@
 # 会话内未来价值与列表重排
 
-基于RecFlow请求日志，构建会话内未来价值标签，结合用户历史行为和当前列表预测后续累计有效观看。当前实现数据处理、统计基线和Attention-DNN序数模型，尚未实现PPO或反事实策略评估。
+基于RecFlow请求日志，构建会话内未来价值标签，结合用户历史行为和当前列表预测后续累计有效观看。已实现数据处理、统计基线、Attention-DNN序数模型，以及共享列表生成器上的BC、DT-F和冻结价值评分器驱动的单请求PPO。尚无真实策略收益或反事实评估结论。
 
-**当前状态：项目代码已创建，尚未安装依赖、执行预处理、运行测试或训练。** 此前工作目录中的原始数据已复制到 data/raw/，已有标签和特征保存在 data/imported/，来源与SHA256校验记录保存在 data/provenance/。
+**当前状态（2026-11-16）：已创建.venv、安装依赖，完整48项测试通过，含合成BC/DT/PPO训练与保存加载。真实RecFlow预处理和正式训练尚未执行。** 此前工作目录中的原始数据已复制到 data/raw/，已有标签和特征保存在 data/imported/，来源与SHA256校验记录保存在 data/provenance/。
 
 ## 目录
 
@@ -11,6 +11,7 @@ configs/                    数据与训练参数
 src/rec_future_value/
   data/                     输入校验、会话、标签、历史特征、批处理
   models/                   基线、内容编码、MLP/GRU未来价值模型
+  policy/                   共享列表生成、BC/DT-F/PPO、冻结评分和独立策略诊断
   train.py                  仅训练和验证，不读取测试集
   evaluate.py               冻结模型的独立评估
 scripts/                    命令行包装入口
@@ -32,7 +33,7 @@ python -m pip install -e '.[dev]'
 python -m pip install -e '.[train,dev]'
 ```
 
-依赖版本范围是初始声明，尚未经本项目环境解析验证；首次验证后应保存锁定的环境版本。
+本机已解析并验证依赖，版本记录见docs/requirements-verified.txt；该记录适用于本次macOS arm64/Python 3.12环境，其他平台需重新验证。
 
 ## 配置和预处理
 
@@ -92,7 +93,13 @@ rfv-evaluate --run-dir RUN_DIRECTORY --split test
 pytest
 ```
 
-未安装PyTorch时跳过神经编码测试，其余标签与时间边界测试仍可运行。完整pytest和神经训练尚未执行；轻量语法与训练分档检查不产生训练结果。
+未安装PyTorch时跳过神经编码测试，其余标签与时间边界测试仍可运行。本次完整pytest 48项通过，包含合成数据上的神经前向/反向和策略训练链路；真实数据训练尚未执行，测试通过不代表推荐效果已验证。
+
+## DT与PPO对照实验
+
+第一轮固定同一批10项代理视频进行纯重排。DT-F以当前指定未来回报为条件学习日志列表；PPO采样完整列表后，由冻结序数价值模型解码给出一次奖励。两者共用列表生成器，由同一BC checkpoint初始化。训练只读train/validation，测试生成不需要真实未来回报。
+
+配置为configs/policy.yaml；新增命令为rfv-policy-prepare、rfv-policy-train、rfv-policy-evaluate。完整使用步骤、数据边界和验证记录见[策略实验说明](docs/policy_experiments.md)。先训练并验证原未来价值模型，再配置scorer_run进行策略对照；评分器下的分数上涨不能直接视为真实收益提升。
 
 详细口径见 docs/research_protocol.md 和 docs/data_schema.md。当前小样本仅用于流程开发，后续先扩大数据，再进行模型消融和策略研究。
 
