@@ -1,0 +1,14 @@
+# Fixed user cohort extracted from the pinned source release; see docs/data_expansion.md.
+candidates_glob: ../data/raw/cohort_mod100_20240205_20240218/*.feather
+exposures_glob: ../data/raw/realshow/*.feather
+output_dir: ../data/processed/recflow_v2_mod100_14d
+snapshot_cache_dir: ../data/processed/_snapshot_cache_recflow_mod100_14d
+feature_chunk_size: 256
+candidate_duplicate_policy: collapse_identical_unused
+session_gap_minutes: 30
+split_fractions: [0.70, 0.85]
+gammas: [0.95, 0.99]
+history:
+  lag_minutes: 30
+  max_time_groups: 20
+proxy_slate_size: 10

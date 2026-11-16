@@ -30,10 +30,11 @@ def history_features(events, now_ms, request_id, lag_minutes=30, max_groups=20):
     return out
 
 
-def enrich_context(context, labels, events, lag_minutes=30, max_groups=20):
+def enrich_context(context, labels, events, lag_minutes=30, max_groups=20, *, by_user=None):
     metadata = labels[["request_id", "session_id", "step", "split", "usable_for_model"]]
     context = context.merge(metadata, on="request_id", validate="one_to_one")
-    by_user = {uid: g for uid, g in events.groupby("user_id")}
+    if by_user is None:
+        by_user = {uid: g for uid, g in events.groupby("user_id")}
     rows = []
     for record in context.to_dict("records"):
         row = dict(record)
