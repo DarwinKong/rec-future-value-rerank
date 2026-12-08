@@ -13,7 +13,11 @@ BEHAVIOR = ["effective_view", "long_view", "like", "follow", "forward", "comment
 
 
 def load_candidates(paths, *, duplicate_policy="error"):
-    if duplicate_policy not in {"error", "collapse_identical_unused"}:
+    if duplicate_policy not in {
+        "error",
+        "collapse_identical_unused",
+        "collapse_identical_unexposed",
+    }:
         raise ValueError("Unknown candidate duplicate policy")
     frames, metadata = [], []
     for path in paths:
@@ -32,20 +36,33 @@ def load_candidates(paths, *, duplicate_policy="error"):
             raise ValueError("Duplicate request/video rows; refusing silent deduplication")
         duplicates = x.loc[repeated]
         unique = duplicates.drop_duplicates()
-        # Only redundant rows that cannot enter rewards, stage candidates or the
-        # proxy slate may be collapsed. Conflicting attributes always fail.
+        # An identical unexposed stage copy has the same video and stage index;
+        # collapsing it restores one candidate at that position. Feedback and
+        # proxy-slate duplicates remain ambiguous, so they always fail.
         if (
             unique.duplicated(["request_id", "video_id"]).any()
             or not unique.realshow.eq(0).all()
             or not unique.rerank_pos.eq(0).all()
-            or unique.rerank_index.between(1, 120).any()
+            or (
+                duplicate_policy == "collapse_identical_unused"
+                and unique.rerank_index.between(1, 120).any()
+            )
         ):
             raise ValueError("Conflicting or model/feedback-relevant duplicate candidate rows")
-        discarded = x.loc[x.duplicated(keep="first")].groupby("source_date").size()
+        redundant = x.loc[x.duplicated(keep="first")]
+        discarded = redundant.groupby("source_date").size()
+        stage_discarded = (
+            redundant[redundant.rerank_index.between(1, 120)].groupby("source_date").size()
+        )
         x = x.drop_duplicates(keep="first").copy()
         for item in metadata:
+            day = Path(item["path"]).stem
+            total = int(discarded.get(day, 0))
+            stage = int(stage_discarded.get(day, 0))
             item["duplicate_policy"] = duplicate_policy
-            item["collapsed_identical_unused_rows"] = int(discarded.get(Path(item["path"]).stem, 0))
+            item["collapsed_duplicate_rows"] = total
+            item["collapsed_identical_stage_rows"] = stage
+            item["collapsed_identical_unused_rows"] = total - stage
     if not x.realshow.isin([0, 1]).all() or not x.effective_view.isin([0, 1]).all():
         raise ValueError("Exposure/effective_view flags must be binary")
     if not np.isfinite(x.playing_time).all() or (x.playing_time < 0).any():
@@ -107,8 +124,14 @@ def request_snapshots(x, slate_size=10):
     return pd.DataFrame(requests), pd.DataFrame(contexts)
 
 
-def load_exposure_history(paths, users, end_ms):
+def load_exposure_history(paths, users, end_ms, *, duplicate_policy="error", window_start_ms=None):
     """Batch filter avoids loading the full multi-GB release into a DataFrame."""
+    if duplicate_policy not in {"error", "collapse_identical_before_window"}:
+        raise ValueError("Unknown history duplicate policy")
+    if duplicate_policy != "error" and (
+        window_start_ms is None or not np.isfinite(window_start_ms) or window_start_ms >= end_ms
+    ):
+        raise ValueError("History duplicate policy requires a valid label window start")
     frames, metadata = [], []
     for path in paths:
         retained = 0
@@ -132,8 +155,29 @@ def load_exposure_history(paths, users, end_ms):
     if not frames:
         raise ValueError("No historical exposure files/rows found")
     events = pd.concat(frames, ignore_index=True)
-    if events.duplicated(["request_id", "video_id"]).any():
-        raise ValueError("Duplicate historical exposures")
+    repeated = events.duplicated(["request_id", "video_id"], keep=False)
+    if repeated.any():
+        if duplicate_policy == "error":
+            raise ValueError("Duplicate historical exposures")
+        unique = events.loc[repeated].drop_duplicates()
+        if (
+            unique.duplicated(["request_id", "video_id"]).any()
+            or not (unique.request_timestamp < window_start_ms).all()
+        ):
+            raise ValueError("Conflicting or label-window duplicate historical exposures")
+        redundant = events.loc[events.duplicated(keep="first")]
+        dates = (
+            pd.to_datetime(redundant.request_timestamp, unit="ms", utc=True)
+            .dt.tz_convert("Asia/Shanghai")
+            .dt.strftime("%Y-%m-%d")
+        )
+        discarded = dates.value_counts()
+        events = events.drop_duplicates(keep="first").copy()
+        for item in metadata:
+            item["duplicate_policy"] = duplicate_policy
+            item["collapsed_identical_before_window_rows"] = int(
+                discarded.get(Path(item["path"]).stem, 0)
+            )
     return events, metadata
 
 

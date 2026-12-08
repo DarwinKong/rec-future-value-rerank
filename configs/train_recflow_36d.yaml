@@ -1,0 +1,28 @@
+data_dir: ../data/processed/recflow_36d_canonical_v1
+data_manifest_sha256: 30fcd8adcf6da2f66b665a5bec0b398b9a62c670a2dc0d79032425d200abea12
+runs_dir: ../runs
+target: target_future_effective_gamma_0p99
+model: dnn  # dnn | mlp | gru
+seed: 42
+neural:
+  embedding_dim: 16
+  hidden_dim: 64
+  candidate_encoder: attention  # attention | mean
+  candidate_pooling: attention  # attention | mean, used by attention encoder
+  attention_heads: 2
+  history_pooling: sum          # sum | mean
+  mlp_dims: [128, 64]
+  dropout: 0.2
+  batch_size: 32
+  chunk_rows: 1024
+  num_workers: 0
+  epochs: 30
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  patience: 5
+  ordinal:
+    method: zero_plus_positive_quantiles
+    max_positive_bins: 5
+    min_positive_bin_samples: 20
+  include_user_ids: false
+  device: cpu

@@ -4,7 +4,8 @@ exposures_glob: ../data/raw/realshow/*.feather
 output_dir: ../data/processed/recflow_v2_mod100_14d
 snapshot_cache_dir: ../data/processed/_snapshot_cache_recflow_mod100_14d
 feature_chunk_size: 256
-candidate_duplicate_policy: collapse_identical_unused
+candidate_duplicate_policy: collapse_identical_unexposed
+history_duplicate_policy: collapse_identical_before_window
 session_gap_minutes: 30
 split_fractions: [0.70, 0.85]
 gammas: [0.95, 0.99]

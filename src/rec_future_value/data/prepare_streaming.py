@@ -127,7 +127,13 @@ def prepare_streaming(config, config_dir):
     )
     exposure_paths = sorted(glob.glob(str(resolve_path(config["exposures_glob"], config_dir))))
     exposure_paths = [p for p in exposure_paths if Path(p).stem <= max(dates)]
-    events, history_meta = load_exposure_history(exposure_paths, set(requests.user_id), end)
+    events, history_meta = load_exposure_history(
+        exposure_paths,
+        set(requests.user_id),
+        end,
+        duplicate_policy=config.get("history_duplicate_policy", "error"),
+        window_start_ms=start,
+    )
     reconciled = reconcile_feedback(expected_feedback.assign(realshow=1), events, start, end)
     by_user = {user: group for user, group in events.groupby("user_id")}
     output.mkdir(parents=True, exist_ok=True)

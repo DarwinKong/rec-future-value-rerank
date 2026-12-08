@@ -7,6 +7,7 @@ import joblib
 import numpy as np
 from .config import load_config, resolve_path, write_json, file_sha256
 from .data.io import load_split, assert_disjoint_sessions
+from .data.sharded import ShardedSplit, assert_disjoint_shards, read_manifest
 from .data.features import tabular_features
 from .metrics import regression_metrics, ordinal_metrics
 from .models.baseline import build_baselines
@@ -28,7 +29,7 @@ def fit_baseline(train, validation, target, config, output):
 
 def fit_neural(train, validation, target, model_type, config, seed, output, slate_size):
     import torch
-    from torch.utils.data import DataLoader
+    from torch.utils.data import DataLoader, default_convert
     from .data.dataset import FeatureTokenizer, RequestDataset, collate_requests, to_device
     from .data.ordinal_targets import fit_ordinal_spec
     from .models.future_value import FutureValueModel
@@ -38,12 +39,19 @@ def fit_neural(train, validation, target, model_type, config, seed, output, slat
     ordinal_config = config.get("ordinal", {})
     if ordinal_config.get("method", "zero_plus_positive_quantiles") != "zero_plus_positive_quantiles":
         raise ValueError("Unsupported ordinal binning method")
-    spec = fit_ordinal_spec(train[target].to_numpy(float),
+    sharded = isinstance(train, ShardedSplit)
+    targets = train.targets() if sharded else train[target].to_numpy(float)
+    spec = fit_ordinal_spec(targets,
         max_positive_bins=ordinal_config.get("max_positive_bins", 5),
         min_positive_bin_samples=ordinal_config.get("min_positive_bin_samples", 20))
+    del targets
     spec["target"] = target
     write_json(output / "ordinal_spec.json", spec)
-    tokenizer = FeatureTokenizer.fit(train, config.get("include_user_ids", False))
+    if sharded:
+        from .data.sharded_batches import ShardedBatches, fit_tokenizer, frame_batches
+        tokenizer = fit_tokenizer(train, config.get("include_user_ids", False))
+    else:
+        tokenizer = FeatureTokenizer.fit(train, config.get("include_user_ids", False))
     write_json(output / "tokenizer.json", tokenizer.state)
     architecture = dict(model_type=model_type, embedding_dim=config.get("embedding_dim", 16),
         hidden_dim=config.get("hidden_dim", 64), dropout=config.get("dropout", .2),
@@ -58,10 +66,16 @@ def fit_neural(train, validation, target, model_type, config, seed, output, slat
     model = FutureValueModel(tokenizer.state, **architecture).to(device)
     generator = torch.Generator().manual_seed(seed)
     batch_size = config.get("batch_size", 32)
-    loader = DataLoader(RequestDataset(train, tokenizer, target, spec["thresholds"]),
-        batch_size=batch_size, shuffle=True, generator=generator, collate_fn=collate_requests)
-    val_loader = DataLoader(RequestDataset(validation, tokenizer, target, spec["thresholds"]),
-        batch_size=batch_size, shuffle=False, collate_fn=collate_requests)
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if sharded:
+        dataset = ShardedBatches(train, tokenizer, spec["thresholds"], batch_size, seed)
+        loader = dataset.loader(generator=generator, num_workers=config.get("num_workers", 0))
+    else:
+        loader = DataLoader(RequestDataset(train, tokenizer, target, spec["thresholds"]),
+            batch_size=batch_size, shuffle=True, generator=generator, collate_fn=collate_requests)
+        val_loader = DataLoader(RequestDataset(validation, tokenizer, target, spec["thresholds"]),
+            batch_size=batch_size, shuffle=False, collate_fn=collate_requests)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.get("learning_rate", .001),
                                   weight_decay=config.get("weight_decay", .0001))
     criterion = torch.nn.BCEWithLogitsLoss()
@@ -71,10 +85,12 @@ def fit_neural(train, validation, target, model_type, config, seed, output, slat
         raise ValueError("epochs and patience must be positive")
     best_metrics, best_epoch = None, None
     for epoch in range(1, epochs + 1):
+        if sharded:
+            dataset.epoch = epoch
         model.train()
         loss_sum, count = 0., 0
         for batch in loader:
-            batch = to_device(batch, device)
+            batch = to_device(default_convert(batch) if sharded else batch, device)
             optimizer.zero_grad()
             logits = model(batch)
             encoded = model.ordinal.encode_classes(batch["ordinal_class"])
@@ -87,15 +103,32 @@ def fit_neural(train, validation, target, model_type, config, seed, output, slat
             n = len(logits)
             loss_sum += loss.item() * n
             count += n
+        if count != len(train):
+            raise ValueError("Training epoch did not cover the full split")
         model.eval()
         predictions, logits_list = [], []
         with torch.no_grad():
-            for batch in val_loader:
-                logits = model(to_device(batch, device))
-                predictions.append(model.ordinal.expected_value(logits).cpu().numpy())
-                logits_list.append(logits.cpu().numpy())
-        scores = regression_metrics(validation[target], np.concatenate(predictions), validation)
-        scores.update(ordinal_metrics(validation[target], np.concatenate(logits_list), spec["thresholds"]))
+            if sharded:
+                import pandas as pd
+                metadata = []
+                for frame in validation.frames():
+                    metadata.append(frame[[target, "session_id", "user_id"]].copy())
+                    batches = frame_batches(frame, tokenizer, target, spec["thresholds"], batch_size)
+                    for batch in batches:
+                        logits = model(to_device(batch, device))
+                        predictions.append(model.ordinal.expected_value(logits).cpu().numpy())
+                        logits_list.append(logits.cpu().numpy())
+                metrics_frame = pd.concat(metadata, ignore_index=True)
+                if len(metrics_frame) != len(validation):
+                    raise ValueError("Validation did not cover the full split")
+            else:
+                for batch in val_loader:
+                    logits = model(to_device(batch, device))
+                    predictions.append(model.ordinal.expected_value(logits).cpu().numpy())
+                    logits_list.append(logits.cpu().numpy())
+                metrics_frame = validation
+        scores = regression_metrics(metrics_frame[target], np.concatenate(predictions), metrics_frame)
+        scores.update(ordinal_metrics(metrics_frame[target], np.concatenate(logits_list), spec["thresholds"]))
         history.append(dict(epoch=epoch, train_threshold_bce=loss_sum / count, validation=scores))
         if scores["threshold_bce"] < best:
             best, stale, best_metrics, best_epoch = scores["threshold_bce"], 0, scores, epoch
@@ -124,12 +157,26 @@ def main():
     np.random.seed(seed)
     data_dir = resolve_path(config["data_dir"], base)
     target = config["target"]
-    train = load_split(data_dir, "train", target)
-    validation = load_split(data_dir, "validation", target)
-    assert_disjoint_sessions(train, validation)
     manifest_path = data_dir / "manifest.json"
-    import json
-    manifest = json.loads(manifest_path.read_text())
+    manifest_digest = file_sha256(manifest_path)
+    if config.get("data_manifest_sha256", manifest_digest) != manifest_digest:
+        raise ValueError("Dataset manifest differs from training configuration")
+    manifest = read_manifest(data_dir)
+    if manifest.get("schema_version") == 3:
+        if model_type == "baseline":
+            raise ValueError("Schema 3 training supports neural models; baseline needs an in-memory split")
+        chunk_rows = config.get("neural", {}).get("chunk_rows", 1024)
+        train, validation = (ShardedSplit(data_dir, manifest, split, target, chunk_rows)
+                             for split in ("train", "validation"))
+        assert_disjoint_shards(train, validation)
+        inputs = train.input_names() + validation.input_names()
+    else:
+        train = load_split(data_dir, "train", target)
+        validation = load_split(data_dir, "validation", target)
+        assert_disjoint_sessions(train, validation)
+        inputs = [f"{split}_{kind}.parquet" for split in ("train", "validation")
+                  for kind in ("features", "labels")]
+    fingerprints = {name: file_sha256(data_dir / name) for name in inputs}
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + model_type
     output = resolve_path(config["runs_dir"], base) / run_id
     output.mkdir(parents=True, exist_ok=False)
@@ -139,11 +186,9 @@ def main():
         result = fit_neural(train, validation, target, model_type, config.get("neural", {}),
             seed, output, int(manifest["config"].get("proxy_slate_size", 10)))
     run = dict(run_id=run_id, model_type=model_type, target=target, seed=seed, config=config,
-        data_dir=str(data_dir), data_manifest_sha256=file_sha256(manifest_path),
+        data_dir=str(data_dir), data_manifest_sha256=manifest_digest,
         train_rows=len(train), validation_rows=len(validation), prediction_postprocess=("clip_min_0" if model_type == "baseline" else "ordinal_train_bin_mean_decode"),
-        training_inputs_sha256={name: file_sha256(data_dir / name) for name in [
-            "train_features.parquet", "train_labels.parquet", "validation_features.parquet",
-            "validation_labels.parquet"]}, **result)
+        training_inputs_sha256=fingerprints, **result)
     write_json(output / "run.json", run)
     print(f"Saved training run: {output}")
 

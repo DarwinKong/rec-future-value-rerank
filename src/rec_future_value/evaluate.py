@@ -7,11 +7,16 @@ import numpy as np
 import pandas as pd
 from .config import file_sha256, write_json
 from .data.io import load_split, assert_disjoint_sessions
+from .data.sharded import ShardedSplit, assert_disjoint_shards, read_manifest
 from .data.features import tabular_features
 from .metrics import regression_metrics, ordinal_metrics
 
 
 def predict_neural(run_dir, run, frame):
+    return predict_neural_frames(run_dir, run, [frame])[1:]
+
+
+def predict_neural_frames(run_dir, run, frames):
     import torch
     from torch.utils.data import DataLoader
     from .data.dataset import FeatureTokenizer, RequestDataset, collate_requests, to_device
@@ -20,16 +25,20 @@ def predict_neural(run_dir, run, frame):
     model = FutureValueModel(tokenizer.state, **run["architecture"])
     model.load_state_dict(torch.load(run_dir / "model.pt", map_location="cpu", weights_only=True))
     model.eval()
-    loader = DataLoader(RequestDataset(frame, tokenizer, run["target"], run["ordinal_spec"]["thresholds"]), batch_size=128,
-                        shuffle=False, collate_fn=collate_requests)
-    predictions, all_logits, all_probabilities = [], [], []
+    predictions, all_logits, all_probabilities, metadata = [], [], [], []
+    target = run["target"]
     with torch.no_grad():
-        for batch in loader:
-            logits = model(to_device(batch, "cpu"))
-            predictions.append(model.ordinal.expected_value(logits).numpy())
-            all_logits.append(logits.numpy())
-            all_probabilities.append(model.ordinal.class_probabilities(logits).numpy())
-    return np.concatenate(predictions), np.concatenate(all_logits), np.concatenate(all_probabilities)
+        for frame in frames:
+            metadata.append(frame[["request_id", "user_id", "session_id", target]].copy())
+            dataset = RequestDataset(frame, tokenizer, target, run["ordinal_spec"]["thresholds"])
+            loader = DataLoader(dataset, batch_size=128, shuffle=False, collate_fn=collate_requests)
+            for batch in loader:
+                logits = model(to_device(batch, "cpu"))
+                predictions.append(model.ordinal.expected_value(logits).numpy())
+                all_logits.append(logits.numpy())
+                all_probabilities.append(model.ordinal.class_probabilities(logits).numpy())
+    return (pd.concat(metadata, ignore_index=True), np.concatenate(predictions),
+            np.concatenate(all_logits), np.concatenate(all_probabilities))
 
 
 def main():
@@ -46,15 +55,27 @@ def main():
     for name, digest in run["training_inputs_sha256"].items():
         if file_sha256(data / name) != digest:
             raise ValueError(f"Training/validation input changed: {name}")
-    frame = load_split(data, args.split, run["target"])
-    if args.split == "test":
-        assert_disjoint_sessions(load_split(data, "train", run["target"]),
-                                 load_split(data, "validation", run["target"]), frame)
+    manifest = read_manifest(data)
     logits, probabilities = None, None
-    if run["model_type"] == "baseline":
-        prediction = joblib.load(root / "model.joblib").predict(tabular_features(frame))
+    if manifest.get("schema_version") == 3:
+        if run["model_type"] == "baseline":
+            raise ValueError("Schema 3 evaluation requires a neural run")
+        split = ShardedSplit(data, manifest, args.split, run["target"])
+        if args.split == "test":
+            assert_disjoint_shards(ShardedSplit(data, manifest, "train", run["target"]),
+                                   ShardedSplit(data, manifest, "validation", run["target"]), split)
+        frame, prediction, logits, probabilities = predict_neural_frames(root, run, split.frames())
+        if len(frame) != len(split):
+            raise ValueError("Evaluation did not cover the full split")
     else:
-        prediction, logits, probabilities = predict_neural(root, run, frame)
+        frame = load_split(data, args.split, run["target"])
+        if args.split == "test":
+            assert_disjoint_sessions(load_split(data, "train", run["target"]),
+                                     load_split(data, "validation", run["target"]), frame)
+        if run["model_type"] == "baseline":
+            prediction = joblib.load(root / "model.joblib").predict(tabular_features(frame))
+        else:
+            prediction, logits, probabilities = predict_neural(root, run, frame)
     prediction = np.maximum(prediction, 0)
     scores = regression_metrics(frame[run["target"]], prediction, frame)
     if logits is not None:

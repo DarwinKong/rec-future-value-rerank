@@ -42,11 +42,18 @@
 没有 manifest 的目录不能当作完成数据。
 
 提前检查发现源数据中存在完全相同的冗余行。新配置显式启用
-`candidate_duplicate_policy: collapse_identical_unused`，仅折叠全部字段相同、
-`realshow=0`、`rerank_pos=0` 且 `rerank_index` 不在 1—120 的副本，
-源元数据记录折叠行数，原始 Feather 保持不变。它们不进入历史反馈、模型候选或代理
-列表，不删除请求或改变奖励。内容冲突、曝光或 stage/list 相关重复继续报错；
-原预处理默认仍严格拒绝任何请求/视频键重复。
+`candidate_duplicate_policy: collapse_identical_unexposed`，仅折叠全部字段相同、
+`realshow=0` 且 `rerank_pos=0` 的副本。相同视频、相同 stage 位置的完全相同副本
+只保留一次，源元数据分别记录折叠总行数、stage 内及 stage 外的行数，原始 Feather
+保持不变。它们不进入历史反馈或代理列表，不删除请求或改变奖励。全量核验发现 47
+组重复全部满足此条件，其中 5 组在 stage 内；旧 unused 策略会拒绝这 5 组，因此
+新版本显式选择较宽规则。属性冲突、曝光或 proxy top10 相关重复继续报错；
+默认严格拒绝及旧 `collapse_identical_unused` 的含义均保留。
+
+历史曝光另用 `history_duplicate_policy: collapse_identical_before_window`：只允许
+折叠全部字段相同且早于本次完整标签窗口起点的历史副本，逐源日期记录行数。
+全量历史检查发现 38 条这样的冗余行；不会改变当前窗口奖励。属性冲突或当前窗口
+曝光重复仍拒绝，默认入口仍严格报错；历史去重后必须与候选的窗口内曝光完整对账。
 
 日期窗口为上海时间 2024-02-05 00:00 至 02-19 00:00（右端不含）。
 时间切点由原 `split_fractions: [0.70, 0.85]` 得到；跨切点会话按现有规则隔离。
