@@ -10,15 +10,17 @@ def masked_mean(values, mask):
 
 
 class ItemEncoder(nn.Module):
-    def __init__(self, vocab, embedding_dim, hidden_dim):
+    def __init__(self, vocab, embedding_dim, hidden_dim, mask_item_ids=False):
         super().__init__()
+        self.mask_item_ids = mask_item_ids
         self.embeddings = nn.ModuleList([
             nn.Embedding(len(vocab[name]) + 2, embedding_dim, padding_idx=0) for name in ITEM_NAMES])
         self.project = nn.Sequential(nn.Linear(len(ITEM_NAMES) * embedding_dim + 1, hidden_dim),
                                      nn.ReLU())
 
     def forward(self, items):
-        parts = [emb(items["ids"][..., i]) for i, emb in enumerate(self.embeddings)]
+        parts = [emb(items["mask"].long() if self.mask_item_ids and i < 2
+                     else items["ids"][..., i]) for i, emb in enumerate(self.embeddings)]
         return self.project(torch.cat(parts + [items["duration"].unsqueeze(-1)], dim=-1))
 
 
@@ -112,16 +114,41 @@ class CandidateSetEncoder(nn.Module):
 
 class OrderedSlateEncoder(nn.Module):
     """Fixed slots retain item-position correspondence without assuming true display order."""
-    def __init__(self, hidden_dim, slate_size):
+    def __init__(self, hidden_dim, slate_size, mode="relu", heads=2):
         super().__init__()
         if slate_size < 1:
             raise ValueError("slate_size must be positive")
         self.slate_size = slate_size
-        self.project = nn.Sequential(nn.Linear(slate_size * hidden_dim, hidden_dim), nn.ReLU())
+        self.use_attention = mode == "positional_self_attention"
+        if mode == "relu":
+            self.normalize_item = nn.Identity()
+            activation = nn.ReLU()
+        elif mode in ("normalized_leaky_relu", "positional_self_attention"):
+            self.normalize_item = nn.LayerNorm(hidden_dim, elementwise_affine=False)
+            activation = nn.LeakyReLU(negative_slope=0.05)
+        else:
+            raise ValueError(f"Unknown ordered slate mode: {mode}")
+        self.project = nn.Sequential(nn.Linear(slate_size * hidden_dim, hidden_dim), activation)
+        if self.use_attention:
+            # Initialize added parameters without changing the shared model's RNG stream.
+            with torch.random.fork_rng(devices=[]):
+                self.positions = nn.Parameter(torch.empty(slate_size, hidden_dim))
+                nn.init.normal_(self.positions, std=.1)
+                self.attention = nn.MultiheadAttention(hidden_dim, heads, batch_first=True)
+                self.attention_norm = nn.LayerNorm(hidden_dim)
 
     def forward(self, values, mask):
         if values.size(1) > self.slate_size:
             raise ValueError("Slate exceeds configured size")
+        values = self.normalize_item(values)
+        if self.use_attention:
+            tokens = values + self.positions[:values.size(1)].unsqueeze(0)
+            tokens = tokens.masked_fill(~mask.unsqueeze(-1), 0.)
+            safe_mask = mask.clone()
+            safe_mask[~mask.any(1), 0] = True
+            attended, _ = self.attention(tokens, tokens, tokens,
+                                         key_padding_mask=~safe_mask, need_weights=False)
+            values = self.attention_norm(tokens + attended)
         values = values * mask.unsqueeze(-1)
         values = torch.nn.functional.pad(values, (0, 0, 0, self.slate_size - values.size(1)))
         return self.project(values.flatten(1))

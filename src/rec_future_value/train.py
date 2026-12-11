@@ -27,6 +27,44 @@ def fit_baseline(train, validation, target, config, output):
                 selection_metric="validation request MAE")
 
 
+def neural_train_step(model, batch, optimizer, criterion, rank_optimizer=None):
+    import torch
+    from torch.nn import functional as F
+
+    optimizer.zero_grad()
+    pair_count = 0
+    if rank_optimizer is None:
+        logits = model(batch)
+    else:
+        logits, rank = model(batch, return_rank=True)
+        rank_optimizer.zero_grad()
+        target, sessions = batch["target"], batch["session_index"]
+        left, right = torch.triu_indices(len(rank), len(rank), offset=1, device=rank.device)
+        target_diff = target[left] - target[right]
+        pairs = (sessions[left] == sessions[right]) & (sessions[left] >= 0) & (target_diff != 0.)
+        left, right = left[pairs], right[pairs]
+        pair_count = len(left)
+        if pair_count:
+            difference = rank[left] - rank[right]
+            rank_loss = F.softplus(-target_diff[pairs].sign() * difference).mean()
+            if not torch.isfinite(rank_loss):
+                raise ValueError("Nonfinite ranking loss")
+            rank_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.rank_head.parameters(), 1.)
+            rank_optimizer.step()
+            rank_optimizer.zero_grad(set_to_none=True)
+
+    loss = criterion(logits, model.ordinal.encode_classes(batch["ordinal_class"]))
+    if not torch.isfinite(loss):
+        raise ValueError("Nonfinite ordinal loss")
+    loss.backward()
+    # The detached rank head has no value gradient; its gradients were clipped separately.
+    value_parameters = (parameter for group in optimizer.param_groups for parameter in group["params"])
+    torch.nn.utils.clip_grad_norm_(value_parameters, 1.)
+    optimizer.step()
+    return loss.item(), len(logits), pair_count
+
+
 def fit_neural(train, validation, target, model_type, config, seed, output, slate_size):
     import torch
     from torch.utils.data import DataLoader, default_convert
@@ -47,16 +85,21 @@ def fit_neural(train, validation, target, model_type, config, seed, output, slat
     del targets
     spec["target"] = target
     write_json(output / "ordinal_spec.json", spec)
+    mask_item_ids = config.get("mask_item_ids", False)
+    independent_rank_head = config.get("independent_rank_head", False)
     if sharded:
         from .data.sharded_batches import ShardedBatches, fit_tokenizer, frame_batches
-        tokenizer = fit_tokenizer(train, config.get("include_user_ids", False))
+        tokenizer = fit_tokenizer(train, config.get("include_user_ids", False), mask_item_ids)
     else:
-        tokenizer = FeatureTokenizer.fit(train, config.get("include_user_ids", False))
+        tokenizer = FeatureTokenizer.fit(train, config.get("include_user_ids", False), mask_item_ids)
     write_json(output / "tokenizer.json", tokenizer.state)
     architecture = dict(model_type=model_type, embedding_dim=config.get("embedding_dim", 16),
         hidden_dim=config.get("hidden_dim", 64), dropout=config.get("dropout", .2),
         slate_size=slate_size, ordinal_thresholds=spec["thresholds"],
         class_representatives=spec["representatives"],
+        ordered_slate_mode=config.get("ordered_slate_mode", "relu"),
+        mask_item_ids=mask_item_ids, user_lhuc=config.get("user_lhuc", False),
+        independent_rank_head=independent_rank_head,
         candidate_encoder=config.get("candidate_encoder", "attention"),
         candidate_pooling=config.get("candidate_pooling", "attention"),
         attention_heads=config.get("attention_heads", 2),
@@ -69,15 +112,23 @@ def fit_neural(train, validation, target, model_type, config, seed, output, slat
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
     if sharded:
-        dataset = ShardedBatches(train, tokenizer, spec["thresholds"], batch_size, seed)
+        dataset = ShardedBatches(train, tokenizer, spec["thresholds"], batch_size, seed,
+                                 track_sessions=independent_rank_head)
         loader = dataset.loader(generator=generator, num_workers=config.get("num_workers", 0))
     else:
-        loader = DataLoader(RequestDataset(train, tokenizer, target, spec["thresholds"]),
+        loader = DataLoader(RequestDataset(train, tokenizer, target, spec["thresholds"],
+                                           track_sessions=independent_rank_head),
             batch_size=batch_size, shuffle=True, generator=generator, collate_fn=collate_requests)
         val_loader = DataLoader(RequestDataset(validation, tokenizer, target, spec["thresholds"]),
             batch_size=batch_size, shuffle=False, collate_fn=collate_requests)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config.get("learning_rate", .001),
+    value_parameters = (parameter for name, parameter in model.named_parameters()
+                        if not name.startswith("rank_head."))
+    optimizer = torch.optim.AdamW(value_parameters, lr=config.get("learning_rate", .001),
                                   weight_decay=config.get("weight_decay", .0001))
+    rank_optimizer = None
+    if independent_rank_head:
+        rank_optimizer = torch.optim.AdamW(model.rank_head.parameters(),
+            lr=config.get("learning_rate", .001), weight_decay=config.get("weight_decay", .0001))
     criterion = torch.nn.BCEWithLogitsLoss()
     best, stale, history = float("inf"), 0, []
     epochs, patience = config.get("epochs", 30), config.get("patience", 5)
@@ -88,21 +139,13 @@ def fit_neural(train, validation, target, model_type, config, seed, output, slat
         if sharded:
             dataset.epoch = epoch
         model.train()
-        loss_sum, count = 0., 0
+        loss_sum, count, rank_pairs = 0., 0, 0
         for batch in loader:
             batch = to_device(default_convert(batch) if sharded else batch, device)
-            optimizer.zero_grad()
-            logits = model(batch)
-            encoded = model.ordinal.encode_classes(batch["ordinal_class"])
-            loss = criterion(logits, encoded)
-            if not torch.isfinite(loss):
-                raise ValueError("Nonfinite ordinal loss")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
-            optimizer.step()
-            n = len(logits)
-            loss_sum += loss.item() * n
+            loss, n, pairs = neural_train_step(model, batch, optimizer, criterion, rank_optimizer)
+            loss_sum += loss * n
             count += n
+            rank_pairs += pairs
         if count != len(train):
             raise ValueError("Training epoch did not cover the full split")
         model.eval()
@@ -129,7 +172,10 @@ def fit_neural(train, validation, target, model_type, config, seed, output, slat
                 metrics_frame = validation
         scores = regression_metrics(metrics_frame[target], np.concatenate(predictions), metrics_frame)
         scores.update(ordinal_metrics(metrics_frame[target], np.concatenate(logits_list), spec["thresholds"]))
-        history.append(dict(epoch=epoch, train_threshold_bce=loss_sum / count, validation=scores))
+        row = dict(epoch=epoch, train_threshold_bce=loss_sum / count, validation=scores)
+        if independent_rank_head:
+            row["rank_training_pairs"] = rank_pairs
+        history.append(row)
         if scores["threshold_bce"] < best:
             best, stale, best_metrics, best_epoch = scores["threshold_bce"], 0, scores, epoch
             torch.save({name: value.detach().cpu() for name, value in model.state_dict().items()},

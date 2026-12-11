@@ -8,11 +8,12 @@ from .dataset import FeatureTokenizer, ITEM_NAMES, ITEM_PREFIXES, RequestDataset
 from .features import tabular_features
 
 
-def fit_tokenizer(split, include_user_ids=False):
+def fit_tokenizer(split, include_user_ids=False, mask_item_ids=False):
     profiles = ["age_category", "gender_category", "province_category"]
     if include_user_ids:
         profiles += ["user_id", "device_id"]
     vocab_values = {name: set() for name in ITEM_NAMES + profiles}
+    item_vocab_names = ITEM_NAMES[2:] if mask_item_ids else ITEM_NAMES
     # Read only the columns that the existing tabular feature function and vocab need.
     names = pq.ParquetFile(split.pairs[0][0]).schema_arrow.names
     required = {"request_id", "split", "usable_for_model", "hour_sin", "hour_cos",
@@ -23,7 +24,7 @@ def fit_tokenizer(split, include_user_ids=False):
     count = 0
     for frame in split.frames(columns=columns):
         for prefix in ITEM_PREFIXES:
-            for name in ITEM_NAMES:
+            for name in item_vocab_names:
                 values = np.concatenate(frame[f"{prefix}_{name}"].to_numpy())
                 vocab_values[name].update(map(str, np.unique(values)))
         for name in profiles:
@@ -57,11 +58,12 @@ def fit_tokenizer(split, include_user_ids=False):
                                  mean=mean.tolist(), std=std.tolist()))
 
 
-def frame_batches(frame, tokenizer, target, thresholds, batch_size, rng=None):
+def frame_batches(frame, tokenizer, target, thresholds, batch_size, rng=None, track_sessions=False):
     order = np.arange(len(frame)) if rng is None else rng.permutation(len(frame))
     for start in range(0, len(order), batch_size):
         rows = frame.iloc[order[start:start + batch_size]]
-        yield collate_requests(RequestDataset(rows, tokenizer, target, thresholds))
+        yield collate_requests(RequestDataset(rows, tokenizer, target, thresholds,
+                                               track_sessions=track_sessions))
 
 
 def numpy_batch(batch):
@@ -74,13 +76,14 @@ def keep_batch(batch):
 
 
 class ShardedBatches(IterableDataset):
-    def __init__(self, split, tokenizer, thresholds, batch_size, seed):
+    def __init__(self, split, tokenizer, thresholds, batch_size, seed, track_sessions=False):
         self.split = split
         self.tokenizer = tokenizer
         self.thresholds = thresholds
         self.batch_size = batch_size
         self.seed = seed
         self.epoch = 0
+        self.track_sessions = track_sessions
 
     def loader(self, **kwargs):
         # Keep worker output as NumPy so local multiprocessing needs no Torch shared memory.
@@ -94,5 +97,5 @@ class ShardedBatches(IterableDataset):
         rng = np.random.default_rng([self.seed, self.epoch, worker_id])
         for frame in self.split.frames(indices):
             for batch in frame_batches(frame, self.tokenizer, self.split.target, self.thresholds,
-                                       self.batch_size, rng):
+                                       self.batch_size, rng, self.track_sessions):
                 yield numpy_batch(batch) if worker else batch

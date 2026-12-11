@@ -1,5 +1,6 @@
 """PyTorch adapter. Fit vocabularies and numeric statistics on training features only."""
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import Dataset
 from .features import tabular_features
@@ -16,12 +17,15 @@ class FeatureTokenizer:
         self.state = state
 
     @classmethod
-    def fit(cls, frame, include_user_ids=False):
+    def fit(cls, frame, include_user_ids=False, mask_item_ids=False):
         profiles = ["age_category", "gender_category", "province_category"]
         if include_user_ids:
             profiles += ["user_id", "device_id"]
         vocab = {}
         for name in ITEM_NAMES:
+            if mask_item_ids and name in ITEM_NAMES[:2]:
+                vocab[name] = {}
+                continue
             values = set()
             for prefix in ITEM_PREFIXES:
                 for array in frame[prefix + "_" + name]:
@@ -64,9 +68,10 @@ class FeatureTokenizer:
 
 
 class RequestDataset(Dataset):
-    def __init__(self, frame, tokenizer, target, ordinal_thresholds=None):
+    def __init__(self, frame, tokenizer, target, ordinal_thresholds=None, track_sessions=False):
         self.records = tokenizer.encode_frame(frame)
         self.targets = frame[target].to_numpy(dtype=np.float32)
+        self.sessions = pd.factorize(frame["session_id"])[0] if track_sessions else None
         # Bin assignment uses original float64 labels before batching/downcasting.
         self.classes = (ordinal_classes(frame[target].to_numpy(float), ordinal_thresholds)
                         if ordinal_thresholds is not None else np.full(len(frame), -1))
@@ -75,11 +80,12 @@ class RequestDataset(Dataset):
         return len(self.records)
 
     def __getitem__(self, index):
-        return self.records[index], self.targets[index], self.classes[index]
+        sample = (self.records[index], self.targets[index], self.classes[index])
+        return sample if self.sessions is None else (*sample, self.sessions[index])
 
 
 def collate_requests(samples):
-    records, targets, classes = zip(*samples)
+    records, targets, classes, *sessions = zip(*samples, strict=True)
     batch = {name: torch.from_numpy(np.stack([r[name] for r in records]))
              for name in ["numeric", "profile"]}
     for prefix in ITEM_PREFIXES:
@@ -103,6 +109,8 @@ def collate_requests(samples):
             batch[prefix].update(groups=torch.from_numpy(groups), behavior=torch.from_numpy(behavior))
     batch["target"] = torch.tensor(np.asarray(targets), dtype=torch.float32)
     batch["ordinal_class"] = torch.tensor(np.asarray(classes), dtype=torch.long)
+    if sessions:
+        batch["session_index"] = torch.tensor(sessions[0], dtype=torch.long)
     return batch
 
 
